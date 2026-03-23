@@ -19,5 +19,9 @@
 
 # !Makefile
 
+!.goreleaser.yaml
+!.github/
+!.github/**
+
 # ...even if they are in subdirectories
 !*/

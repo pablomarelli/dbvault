@@ -14,6 +14,12 @@ import (
 )
 
 var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
+var (
 	envFlag       string
 	urlFlag       bool
 	setNvimDBFlag bool
@@ -60,9 +66,10 @@ func getNvimDBPath() (string, error) {
 }
 
 var credentialsCmd = &cobra.Command{
-	Use:   "dbvault [url] [setNvimDB]",
-	Short: "Retrieve credentials from Hashicorp Vault",
-	Run:   root,
+	Use:     "dbvault [url] [setNvimDB]",
+	Short:   "Retrieve credentials from Hashicorp Vault",
+	Version: version,
+	Run:     root,
 }
 
 func init() {
@@ -92,6 +99,12 @@ func root(cmd *cobra.Command, args []string) {
 	if err != nil {
 		fmt.Println(err)
 		return
+	}
+
+	switch *selectedEnv {
+	case "prod":
+		// prod
+	case "dev", "sqa":
 	}
 
 	item, err := bitwarden.GetOrCreateBWItem(bwItem, sessionToken)
