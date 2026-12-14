@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"os"
 	"strings"
+
+	"vault/cmd/bitwarden"
+	"vault/cmd/provider"
 )
 
 type VaultConfig struct {
@@ -15,12 +18,6 @@ type VaultConfig struct {
 	DatabaseURL string `json:"database_url"`
 	Username    string `json:"username"`
 	Password    string `json:"password"`
-}
-
-type VaultRequest struct {
-	VaultAddress string `json:"vault_address"`
-	VaultUser    string `json:"vault_user"`
-	Password     string `json:"password"`
 }
 
 type VaultResponse struct {
@@ -81,9 +78,95 @@ type VaultConnectionConfigResponse struct {
 	} `json:"data"`
 }
 
-type Database struct {
-	Name        string
-	Environment string
+type Provider struct {
+	env            string
+	bwItem         string
+	nonInteractive bool
+	config         VaultConfig
+	token          string
+}
+
+func NewProvider(env, bwItem string, nonInteractive bool) *Provider {
+	if bwItem == "" {
+		bwItem = fmt.Sprintf("vault-%s", env)
+	}
+	return &Provider{
+		env:            env,
+		bwItem:         bwItem,
+		nonInteractive: nonInteractive,
+	}
+}
+
+func (p *Provider) authenticate() error {
+	if p.token != "" {
+		return nil
+	}
+
+	sessionToken, err := bitwarden.GetSession(p.nonInteractive)
+	if err != nil {
+		return err
+	}
+
+	item, err := bitwarden.GetOrCreateBWItem(p.bwItem, sessionToken, p.nonInteractive)
+	if err != nil {
+		return fmt.Errorf("error getting Bitwarden item %q: %w", p.bwItem, err)
+	}
+
+	cfg := VaultConfig{
+		Username: item.Login.Username,
+		Password: item.Login.Password,
+	}
+	for _, field := range item.Fields {
+		switch field.Name {
+		case "URL":
+			cfg.VaultURL = field.Value
+		case "DB-URL":
+			cfg.DatabaseURL = field.Value
+		}
+	}
+
+	token, err := GetVaultToken(cfg)
+	if err != nil {
+		return fmt.Errorf("error retrieving token from vault: %w", err)
+	}
+
+	p.config = cfg
+	p.token = token
+	return nil
+}
+
+func (p *Provider) ListDatabases() ([]provider.Database, error) {
+	if err := p.authenticate(); err != nil {
+		return nil, err
+	}
+	return GetVaultDatabaseList(p.config, p.token, p.env)
+}
+
+func (p *Provider) GetCredentials(db string) (provider.Credentials, error) {
+	if err := p.authenticate(); err != nil {
+		return provider.Credentials{}, err
+	}
+
+	creds, err := GetDatabaseCredentials(p.config, p.token, db)
+	if err != nil {
+		return provider.Credentials{}, fmt.Errorf("error retrieving db credentials from vault: %w", err)
+	}
+
+	var fullURL string
+	if connURL, err := GetDatabaseConnectionURL(p.config, p.token, db); err == nil && connURL != "" {
+		replacer := strings.NewReplacer(
+			"{{username}}", creds.Data.Username,
+			"{{password}}", creds.Data.Password,
+			"{{database}}", db,
+		)
+		fullURL = replacer.Replace(connURL)
+	}
+
+	return provider.Credentials{
+		Username: creds.Data.Username,
+		Password: creds.Data.Password,
+		URL:      fullURL,
+	}, nil
 }
 
 func HTTPRequest(method, url string, body, headers map[string]any) ([]byte, error) {
@@ -146,11 +229,10 @@ func GetVaultToken(vaultConfig VaultConfig) (string, error) {
 	}
 
 	var response VaultResponse
-	err = json.Unmarshal(res, &response)
-	if err != nil {
+	if err := json.Unmarshal(res, &response); err != nil {
 		return "", fmt.Errorf("error while unmarshalling vault response: %w", err)
 	}
-	return string(response.Auth.ClientToken), nil
+	return response.Auth.ClientToken, nil
 }
 
 func GetDatabaseConnectionURL(vaultConfig VaultConfig, token, dbName string) (string, error) {
@@ -167,8 +249,7 @@ func GetDatabaseConnectionURL(vaultConfig VaultConfig, token, dbName string) (st
 	}
 
 	var response VaultConnectionConfigResponse
-	err = json.Unmarshal(res, &response)
-	if err != nil {
+	if err := json.Unmarshal(res, &response); err != nil {
 		return "", fmt.Errorf("error unmarshalling config response: %w", err)
 	}
 
@@ -191,21 +272,15 @@ func GetDatabaseCredentials(vaultConfig VaultConfig, token, selected string) (Va
 	}
 
 	var credentials VaultResponse
-	err = json.Unmarshal(res, &credentials)
-	if err != nil {
+	if err := json.Unmarshal(res, &credentials); err != nil {
 		return VaultResponse{}, fmt.Errorf("error in unmarshalling the credentials: %w", err)
 	}
 
 	return credentials, nil
 }
 
-func GetVaultDatabaseList(vaultConfig VaultConfig, env string) ([]Database, error) {
+func GetVaultDatabaseList(vaultConfig VaultConfig, token, env string) ([]provider.Database, error) {
 	configURL := fmt.Sprintf("%s/v1/database/config?list=true", vaultConfig.VaultURL)
-
-	token, err := GetVaultToken(vaultConfig)
-	if err != nil {
-		return nil, fmt.Errorf("error while getting the vault token: %w", err)
-	}
 
 	vaultReqBody := map[string]any{}
 	headers := map[string]any{
@@ -218,46 +293,29 @@ func GetVaultDatabaseList(vaultConfig VaultConfig, env string) ([]Database, erro
 	}
 
 	var vaultDatabaseList VaultDatabaseResponse
-	err = json.Unmarshal(res, &vaultDatabaseList)
-	if err != nil {
+	if err := json.Unmarshal(res, &vaultDatabaseList); err != nil {
 		return nil, fmt.Errorf("error unmarshalling vault database list: %w", err)
 	}
-	var databaseList []Database
-	for _, v := range vaultDatabaseList.Data.Keys {
-		databaseList = append(databaseList, Database{Name: v, Environment: env})
-	}
 
+	databaseList := make([]provider.Database, 0, len(vaultDatabaseList.Data.Keys))
+	for _, v := range vaultDatabaseList.Data.Keys {
+		databaseList = append(databaseList, provider.Database{Name: v, Environment: env})
+	}
 	return databaseList, nil
 }
 
-func GetDatabaseList(env, bwToken string, vaultConfig VaultConfig) ([]Database, error) {
-	var databases []Database
-	var err error
-	switch env {
-	case "prod":
-		databases, err = GetVaultDatabaseList(vaultConfig, env)
-		if err != nil {
-			return nil, fmt.Errorf("error while retrieving the database list from vault: %w", err)
-		}
-	case "sqa":
-		// AWS
-		fmt.Println("AWS credentials retrieving feature is in development")
-	case "dev":
-		// AWS
-		fmt.Println("AWS credentials retrieving feature is in development")
+func UpdateNvimDB(nvimDBPath, environment, selected, fullURL string) error {
+	if fullURL == "" {
+		return fmt.Errorf("no connection URL available for %s-%s", environment, selected)
 	}
-	return databases, nil
-}
 
-func UpdateNvimDB(nvimDBPath string, dbCredentials VaultResponse, environment, selected, fullURL string) error {
 	dbFile, err := os.ReadFile(nvimDBPath)
 	if err != nil {
 		return fmt.Errorf("error opening db connections file: %w", err)
 	}
 
 	var nvimDB []DBConnections
-	err = json.Unmarshal(dbFile, &nvimDB)
-	if err != nil {
+	if err := json.Unmarshal(dbFile, &nvimDB); err != nil {
 		return fmt.Errorf("error parsing the db connections file: %w", err)
 	}
 
@@ -268,18 +326,16 @@ func UpdateNvimDB(nvimDBPath string, dbCredentials VaultResponse, environment, s
 		if conn.Name == searchName {
 			nvimDB[i].URL = fullURL
 			found = true
-			fmt.Printf("✓ Updated connection: %s\n", searchName)
+			fmt.Fprintf(os.Stderr, "✓ Updated connection: %s\n", searchName)
 			break
 		}
 	}
 	if !found {
-		newConn := DBConnections{
+		nvimDB = append(nvimDB, DBConnections{
 			Name: searchName,
 			URL:  fullURL,
-		}
-		nvimDB = append(nvimDB, newConn)
-		fmt.Printf("✓ Added new connection: %s\n", searchName)
-
+		})
+		fmt.Fprintf(os.Stderr, "✓ Added new connection: %s\n", searchName)
 	}
 
 	updatedData, err := json.MarshalIndent(nvimDB, "", "  ")
@@ -287,5 +343,5 @@ func UpdateNvimDB(nvimDBPath string, dbCredentials VaultResponse, environment, s
 		return fmt.Errorf("error while marshal indenting the connections: %w", err)
 	}
 
-	return os.WriteFile(nvimDBPath, updatedData, 0644)
+	return os.WriteFile(nvimDBPath, updatedData, 0600)
 }

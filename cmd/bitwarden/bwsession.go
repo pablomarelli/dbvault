@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"vault/cmd/utils"
 )
 
 func getCacheDir() (string, error) {
@@ -57,8 +59,8 @@ func readBWSession() (string, error) {
 	return content, nil
 }
 
-func unlockRaw() (string, error) {
-	unlockCmd := exec.Command("bw", "unlock", "--raw")
+func unlockRaw(bwBin string) (string, error) {
+	unlockCmd := exec.Command(bwBin, "unlock", "--raw")
 	unlockCmd.Stdin = os.Stdin
 	unlockCmd.Stderr = os.Stderr
 	sessionToken, err := unlockCmd.Output()
@@ -69,67 +71,83 @@ func unlockRaw() (string, error) {
 }
 
 func GetSessionOrLogin() (string, error) {
+	return GetSession(false)
+}
+
+func GetSession(nonInteractive bool) (string, error) {
+	bwBin, err := utils.FindBinary("bw")
+	if err != nil {
+		return "", err
+	}
+
 	cachedToken, _ := readBWSession()
 
-	statusCmd := exec.Command("bw", "status")
+	statusCmd := exec.Command(bwBin, "status")
 	if cachedToken != "" {
 		statusCmd.Env = append(os.Environ(), "BW_SESSION="+cachedToken)
 	}
 
 	output, err := statusCmd.CombinedOutput()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("bw status failed: %s", strings.TrimSpace(string(output)))
 	}
 
 	var data map[string]any
-	err = json.Unmarshal(output, &data)
-	if err != nil {
-		return "", fmt.Errorf("error Unmarshalling JSON: %w", err)
+	if err := json.Unmarshal(output, &data); err != nil {
+		return "", fmt.Errorf("error unmarshalling bw status JSON: %w", err)
 	}
-	if status, ok := data["status"].(string); ok {
-		fmt.Println("Status: ", status)
 
-		var sessionToken string
+	status, ok := data["status"].(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected bw status output")
+	}
 
-		switch status {
-		case "unauthenticated":
-			loginCmd := exec.Command("bw", "login")
-			loginCmd.Stdin = os.Stdin
-			loginCmd.Stdout = os.Stdout
-			loginCmd.Stderr = os.Stderr
-			err := loginCmd.Run()
-			if err != nil {
-				return "", err
-			}
-			sessionToken, err = unlockRaw()
-			if err != nil {
-				return "", fmt.Errorf("error unmarshalling JSON: %w", err)
-			}
-			err = writeBWSession(sessionToken)
-			if err != nil {
-				return "", fmt.Errorf("unlock after login failed: %w", err)
-			}
-		case "locked":
-			fmt.Println("Bitwarden locked, unlocking...")
-			sessionToken, err = unlockRaw()
-			if err != nil {
-				return "", fmt.Errorf("unlock failed: %w", err)
-			}
-			err = writeBWSession(sessionToken)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to cache session: %v\n", err)
-			}
-		case "unlocked":
-			if cachedToken != "" {
-				return cachedToken, nil
-			}
-			return "", fmt.Errorf("vault unlocked but no session token found")
-		default:
-			return "", fmt.Errorf("unknown bitwarden status: %w", err)
+	if !nonInteractive {
+		fmt.Fprintln(os.Stderr, "Status:", status)
+	}
+
+	switch status {
+	case "unauthenticated":
+		if nonInteractive {
+			return "", fmt.Errorf("bitwarden is not logged in; run 'bw login' or 'dbvault' in a terminal first")
 		}
-
-		return string(sessionToken), nil
+		loginCmd := exec.Command(bwBin, "login")
+		loginCmd.Stdin = os.Stdin
+		loginCmd.Stdout = os.Stderr
+		loginCmd.Stderr = os.Stderr
+		if err := loginCmd.Run(); err != nil {
+			return "", err
+		}
+		sessionToken, err := unlockRaw(bwBin)
+		if err != nil {
+			return "", fmt.Errorf("unlock after login failed: %w", err)
+		}
+		if err := writeBWSession(sessionToken); err != nil {
+			return "", fmt.Errorf("failed to cache session: %w", err)
+		}
+		return sessionToken, nil
+	case "locked":
+		if nonInteractive {
+			return "", fmt.Errorf("bitwarden is locked; run 'dbvault' or 'bw unlock' in a terminal first")
+		}
+		fmt.Fprintln(os.Stderr, "Bitwarden locked, unlocking...")
+		sessionToken, err := unlockRaw(bwBin)
+		if err != nil {
+			return "", fmt.Errorf("unlock failed: %w", err)
+		}
+		if err := writeBWSession(sessionToken); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to cache session: %v\n", err)
+		}
+		return sessionToken, nil
+	case "unlocked":
+		if cachedToken != "" {
+			return cachedToken, nil
+		}
+		if envToken := strings.TrimSpace(os.Getenv("BW_SESSION")); envToken != "" {
+			return envToken, nil
+		}
+		return "", fmt.Errorf("bitwarden is unlocked but no session token found in ~/.cache/.bw_session or BW_SESSION")
+	default:
+		return "", fmt.Errorf("unknown bitwarden status: %s", status)
 	}
-
-	return "", nil
 }

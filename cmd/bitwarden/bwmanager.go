@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 
 	"golang.org/x/term"
+	"vault/cmd/utils"
 )
 
 type BitwardenItem struct {
@@ -38,66 +40,76 @@ type Field struct {
 	LinkedID *string `json:"linkedId"`
 }
 
-func GetOrCreateBWItem(bwItem, bwSession string) (*BitwardenItem, error) {
-	fmt.Println("Retrieving BW item")
+func GetOrCreateBWItem(bwItem, bwSession string, nonInteractive bool) (*BitwardenItem, error) {
+	bwBin, err := utils.FindBinary("bw")
+	if err != nil {
+		return nil, err
+	}
 
-	getBWItemCmd := exec.Command("bw", "get", "item", bwItem, "--session", bwSession)
-	out, _ := getBWItemCmd.CombinedOutput()
+	if !nonInteractive {
+		fmt.Fprintln(os.Stderr, "Retrieving BW item")
+	}
 
-	if string(out) == "Not found." {
-		newBWItem, err := CreateBWItem(bwItem, bwSession)
+	getBWItemCmd := exec.Command(bwBin, "get", "item", bwItem, "--session", bwSession)
+	out, cmdErr := getBWItemCmd.CombinedOutput()
+
+	if strings.TrimSpace(string(out)) == "Not found." {
+		if nonInteractive {
+			return nil, fmt.Errorf("bitwarden item %q not found", bwItem)
+		}
+		newBWItem, err := CreateBWItem(bwBin, bwItem, bwSession)
 		if err != nil {
 			return nil, fmt.Errorf("error while creating the new bw item: %w", err)
 		}
 		return newBWItem, nil
 	}
+	if cmdErr != nil {
+		return nil, fmt.Errorf("bw get item %q failed: %s", bwItem, strings.TrimSpace(string(out)))
+	}
 
 	var item BitwardenItem
-	err := json.Unmarshal(out, &item)
-	if err != nil {
-		return nil, fmt.Errorf("error Unmarshalling JSON: %w", err)
+	if err := json.Unmarshal(out, &item); err != nil {
+		return nil, fmt.Errorf("error unmarshalling JSON: %w", err)
 	}
 	return &item, nil
 }
 
-func GetBWTemplateItem(bwSession string) (*BitwardenItem, error) {
-	getBWItemCmd := exec.Command("bw", "get", "template", "item", "--session", bwSession)
+func GetBWTemplateItem(bwBin, bwSession string) (*BitwardenItem, error) {
+	getBWItemCmd := exec.Command(bwBin, "get", "template", "item", "--session", bwSession)
 	out, err := getBWItemCmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("error while running the get bw item command: %w", err)
 	}
 
 	var item BitwardenItem
-	err = json.Unmarshal(out, &item)
-	if err != nil {
-		return nil, fmt.Errorf("error Unmarshalling JSON: %w", err)
+	if err := json.Unmarshal(out, &item); err != nil {
+		return nil, fmt.Errorf("error unmarshalling JSON: %w", err)
 	}
 	return &item, nil
 }
 
-func CreateBWItem(bwItem, bwSession string) (*BitwardenItem, error) {
-	fmt.Println("Creating BW item.")
-	fmt.Println("Enter Vault username: ")
+func CreateBWItem(bwBin, bwItem, bwSession string) (*BitwardenItem, error) {
+	fmt.Fprintln(os.Stderr, "Creating BW item.")
+	fmt.Fprintln(os.Stderr, "Enter Vault username: ")
 	var username string
 	fmt.Scan(&username)
 
-	fmt.Println("Enter Vault password: ")
+	fmt.Fprintln(os.Stderr, "Enter Vault password: ")
 	bytePassword, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
+	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read password: %w", err)
 	}
 
-	templateItem, err := GetBWTemplateItem(bwSession)
+	templateItem, err := GetBWTemplateItem(bwBin, bwSession)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read password: %w", err)
+		return nil, fmt.Errorf("failed to get template item: %w", err)
 	}
 	templateItem.Name = bwItem
 	templateItem.Login.Username = username
 	templateItem.Login.Password = string(bytePassword)
-	fmt.Println(templateItem)
 
-	encodeCmd := exec.Command("bw", "encode", "--session", bwSession)
+	encodeCmd := exec.Command(bwBin, "encode", "--session", bwSession)
 	modifiedJSON, err := json.Marshal(templateItem)
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling template item: %w", err)
@@ -106,19 +118,15 @@ func CreateBWItem(bwItem, bwSession string) (*BitwardenItem, error) {
 	encodeCmd.Stdin = bytes.NewReader(modifiedJSON)
 	encodedData, err := encodeCmd.CombinedOutput()
 	if err != nil {
-		fmt.Printf("Encode error: %v\nOutput: %s\n", err, encodedData)
-		return nil, fmt.Errorf("failed to encode: %w", err)
+		return nil, fmt.Errorf("failed to encode: %w (%s)", err, strings.TrimSpace(string(encodedData)))
 	}
 
-	createCmd := exec.Command("bw", "create", "item", "--session", bwSession)
+	createCmd := exec.Command(bwBin, "create", "item", "--session", bwSession)
 	createCmd.Stdin = bytes.NewReader(encodedData)
 	result, err := createCmd.CombinedOutput()
 	if err != nil {
-		fmt.Printf("Create error: %v\nOutput: %s\n", err, result)
-		return nil, fmt.Errorf("failed to create: %w", err)
+		return nil, fmt.Errorf("failed to create: %w (%s)", err, strings.TrimSpace(string(result)))
 	}
-
-	fmt.Println(string(result))
 
 	return templateItem, nil
 }
